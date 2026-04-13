@@ -153,6 +153,14 @@ def create_parser() -> argparse.ArgumentParser:
         help='日志文件路径，如果不指定则只输出到控制台'
     )
     
+    # 进度条控制
+    parser.add_argument(
+        '--no-progress',
+        action='store_true',
+        default=False,
+        help='禁用实时进度条显示 (默认: 启用进度条)'
+    )
+    
     # 版本信息
     parser.add_argument(
         '-v', '--version',
@@ -238,6 +246,7 @@ def print_config(args: argparse.Namespace):
     print(f"超时时间:    {args.timeout}秒")
     print(f"重试次数:    {args.retries}")
     print(f"日志级别:    {args.log_level}")
+    print(f"进度条:      {'禁用' if args.no_progress else '启用'}")
     if args.user_agent:
         print(f"User-Agent:  {args.user_agent[:50]}...")
     if args.log_file:

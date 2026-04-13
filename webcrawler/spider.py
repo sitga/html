@@ -3,6 +3,7 @@
 """
 import time
 import re
+import logging
 from urllib.parse import urljoin, urlparse
 from typing import Set, List, Dict, Optional
 from dataclasses import dataclass, field
@@ -13,6 +14,94 @@ from bs4 import BeautifulSoup
 from .logger import get_logger
 
 logger = get_logger()
+
+
+class CrawlProgressBar:
+    """
+    爬虫进度条管理器
+    使用tqdm实现实时进度显示，支持动态更新总数
+    """
+    
+    def __init__(self, enabled: bool = True, log_level: int = logging.INFO):
+        """
+        初始化进度条
+        
+        Args:
+            enabled: 是否启用进度条
+            log_level: 当前日志级别，DEBUG级别不显示进度条
+        """
+        self._enabled = enabled and log_level > logging.DEBUG
+        self._pbar = None
+        self._total = 0
+        self._completed = 0
+        self._start_time = None
+    
+    def _get_pbar_kwargs(self) -> Dict:
+        """获取tqdm进度条参数，支持Windows/Linux终端自适应"""
+        return {
+            'desc': '爬取进度',
+            'unit': '页',
+            'bar_format': '{l_bar}{bar}| {n_fmt}/{total_fmt} [{rate_fmt}, 剩余:{remaining}]',
+            'dynamic_ncols': True,
+            'leave': True,
+            'smoothing': 0.3,
+            'mininterval': 0.5,
+            'position': 0,
+        }
+    
+    def start(self, initial_total: int = 1):
+        """启动进度条"""
+        if not self._enabled:
+            return
+        
+        try:
+            from tqdm import tqdm
+            self._total = initial_total
+            self._completed = 0
+            self._start_time = time.time()
+            
+            pbar_kwargs = self._get_pbar_kwargs()
+            self._pbar = tqdm(total=self._total, **pbar_kwargs)
+            
+        except ImportError:
+            self._enabled = False
+            logger.debug("tqdm未安装，进度条已禁用")
+    
+    def update_total(self, new_total: int):
+        """更新待爬取总数"""
+        if not self._enabled or self._pbar is None:
+            return
+        
+        if new_total > self._total:
+            self._total = new_total
+            self._pbar.total = new_total
+            self._pbar.refresh()
+    
+    def increment(self, n: int = 1):
+        """增加已完成计数"""
+        if not self._enabled or self._pbar is None:
+            return
+        
+        self._completed += n
+        self._pbar.update(n)
+    
+    def set_postfix(self, **kwargs):
+        """设置进度条后缀信息"""
+        if not self._enabled or self._pbar is None:
+            return
+        self._pbar.set_postfix(**kwargs)
+    
+    def close(self):
+        """关闭进度条"""
+        if self._pbar is not None:
+            self._pbar.close()
+            self._pbar = None
+    
+    def __enter__(self):
+        return self
+    
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
 
 
 @dataclass
@@ -49,7 +138,9 @@ class WebSpider:
         same_domain: bool = True,
         headers: Optional[Dict[str, str]] = None,
         timeout: int = 30,
-        max_retries: int = 3
+        max_retries: int = 3,
+        progress_enabled: bool = True,
+        log_level: int = logging.INFO
     ):
         """
         初始化爬虫
@@ -62,6 +153,8 @@ class WebSpider:
             headers: 自定义请求头
             timeout: 请求超时时间（秒）
             max_retries: 最大重试次数
+            progress_enabled: 是否启用进度条
+            log_level: 日志级别（DEBUG级别禁用进度条）
         """
         self.start_url = start_url
         self.max_depth = max_depth
@@ -94,6 +187,9 @@ class WebSpider:
         
         # 爬取结果列表
         self.results: List[CrawlResult] = []
+        
+        # 进度条
+        self._progress = CrawlProgressBar(enabled=progress_enabled, log_level=log_level)
         
         logger.info(f"爬虫初始化完成: {start_url}")
         logger.info(f"配置: 深度={max_depth}, 延迟={delay}s, 同域名={same_domain}, 超时={timeout}s")
@@ -391,24 +487,45 @@ class WebSpider:
         # 使用队列进行BFS遍历
         url_queue = [(self.start_url, 0)]  # (url, depth)
         
-        while url_queue:
-            url, depth = url_queue.pop(0)
-            
-            # 检查深度限制
-            if depth > self.max_depth:
-                logger.debug(f"达到最大深度，跳过: {url}")
-                continue
-            
-            # 爬取页面
-            result = self._crawl_page(url, depth)
-            self.results.append(result)
-            
-            # 如果不是最后一层，将新链接加入队列
-            if depth < self.max_depth:
-                for link in result.links:
-                    normalized_link = self._normalize_url(link)
-                    if normalized_link not in self.visited_urls:
-                        url_queue.append((link, depth + 1))
+        # 启动进度条
+        self._progress.start(initial_total=1)
+        
+        with self._progress:
+            while url_queue:
+                url, depth = url_queue.pop(0)
+                
+                # 检查深度限制
+                if depth > self.max_depth:
+                    logger.debug(f"达到最大深度，跳过: {url}")
+                    continue
+                
+                # 爬取页面
+                result = self._crawl_page(url, depth)
+                self.results.append(result)
+                
+                # 更新进度条
+                self._progress.increment()
+                
+                # 如果不是最后一层，将新链接加入队列
+                if depth < self.max_depth:
+                    new_urls_added = 0
+                    for link in result.links:
+                        normalized_link = self._normalize_url(link)
+                        if normalized_link not in self.visited_urls and \
+                           not any(normalized_link == self._normalize_url(u) for u, _ in url_queue):
+                            url_queue.append((link, depth + 1))
+                            new_urls_added += 1
+                    
+                    # 更新进度条总数
+                    if new_urls_added > 0:
+                        current_total = len(self.results) + len(url_queue)
+                        self._progress.update_total(current_total)
+                
+                # 更新进度条状态
+                self._progress.set_postfix(
+                    队列=len(url_queue),
+                    成功=sum(1 for r in self.results if r.status_code == 200)
+                )
         
         logger.info(f"爬取完成！共爬取 {len(self.results)} 个页面")
         return self.results

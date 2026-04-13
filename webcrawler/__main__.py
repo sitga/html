@@ -42,7 +42,9 @@ def main():
             same_domain=args.same_domain,
             headers=headers if headers else None,
             timeout=args.timeout,
-            max_retries=args.retries
+            max_retries=args.retries,
+            progress_enabled=not args.no_progress,
+            log_level=log_level
         )
         
         # 开始爬取
