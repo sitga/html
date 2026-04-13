@@ -4,7 +4,7 @@
 import time
 import re
 from urllib.parse import urljoin, urlparse
-from typing import Set, List, Dict, Optional
+from typing import Set, List, Dict, Optional, Callable
 from dataclasses import dataclass, field
 
 import requests
@@ -39,6 +39,7 @@ class WebSpider:
     - 超时控制
     - 请求间隔控制
     - 同域名限制
+    - 进度回调支持
     """
     
     def __init__(
@@ -49,7 +50,10 @@ class WebSpider:
         same_domain: bool = True,
         headers: Optional[Dict[str, str]] = None,
         timeout: int = 30,
-        max_retries: int = 3
+        max_retries: int = 3,
+        on_success: Optional[Callable[[str, str], None]] = None,
+        on_fail: Optional[Callable[[str, str], None]] = None,
+        on_discover: Optional[Callable[[int], None]] = None
     ):
         """
         初始化爬虫
@@ -62,6 +66,9 @@ class WebSpider:
             headers: 自定义请求头
             timeout: 请求超时时间（秒）
             max_retries: 最大重试次数
+            on_success: 爬取成功回调函数 (url, title)
+            on_fail: 爬取失败回调函数 (url, error)
+            on_discover: 发现新链接回调函数 (count)
         """
         self.start_url = start_url
         self.max_depth = max_depth
@@ -70,15 +77,17 @@ class WebSpider:
         self.timeout = timeout
         self.max_retries = max_retries
         
-        # 解析起始URL的域名
+        self.on_success = on_success
+        self.on_fail = on_fail
+        self.on_discover = on_discover
+        
         parsed = urlparse(start_url)
         self.base_domain = parsed.netloc
         self.base_url = f"{parsed.scheme}://{parsed.netloc}"
         
-        # URL去重集合
         self.visited_urls: Set[str] = set()
+        self.pending_urls: Set[str] = set()
         
-        # 默认请求头
         self.headers = {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
                          '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
@@ -88,11 +97,9 @@ class WebSpider:
             'Connection': 'keep-alive',
         }
         
-        # 更新自定义请求头
         if headers:
             self.headers.update(headers)
         
-        # 爬取结果列表
         self.results: List[CrawlResult] = []
         
         logger.info(f"爬虫初始化完成: {start_url}")
@@ -346,26 +353,25 @@ class WebSpider:
             return result
         
         self.visited_urls.add(normalized_url)
+        self.pending_urls.discard(normalized_url)
         
-        # 请求间隔
         if self.delay > 0:
             time.sleep(self.delay)
         
-        # 获取页面
         response = self._fetch_page(url)
         
         if response is None:
             result.error_message = "无法获取页面"
             logger.error(f"爬取失败: {url}")
+            if self.on_fail:
+                self.on_fail(url, result.error_message)
             return result
         
         result.status_code = response.status_code
         
         try:
-            # 解析HTML
             soup = BeautifulSoup(response.text, 'html.parser')
             
-            # 提取数据
             result.title = self._extract_title(soup)
             result.content = self._extract_content(soup)
             result.links = self._extract_links(soup, url)
@@ -373,9 +379,14 @@ class WebSpider:
             
             logger.info(f"成功爬取: {url} - {result.title[:50] if result.title else '无标题'}...")
             
+            if self.on_success:
+                self.on_success(url, result.title)
+            
         except Exception as e:
             result.error_message = f"解析错误: {str(e)}"
             logger.error(f"解析页面失败: {url} - {str(e)}")
+            if self.on_fail:
+                self.on_fail(url, result.error_message)
         
         return result
     
@@ -388,27 +399,32 @@ class WebSpider:
         """
         logger.info("开始爬取...")
         
-        # 使用队列进行BFS遍历
-        url_queue = [(self.start_url, 0)]  # (url, depth)
+        url_queue = [(self.start_url, 0)]
+        
+        if self.on_discover:
+            self.on_discover(1)
         
         while url_queue:
             url, depth = url_queue.pop(0)
             
-            # 检查深度限制
             if depth > self.max_depth:
                 logger.debug(f"达到最大深度，跳过: {url}")
                 continue
             
-            # 爬取页面
             result = self._crawl_page(url, depth)
             self.results.append(result)
             
-            # 如果不是最后一层，将新链接加入队列
             if depth < self.max_depth:
+                new_links_count = 0
                 for link in result.links:
                     normalized_link = self._normalize_url(link)
-                    if normalized_link not in self.visited_urls:
+                    if normalized_link not in self.visited_urls and normalized_link not in self.pending_urls:
                         url_queue.append((link, depth + 1))
+                        self.pending_urls.add(normalized_link)
+                        new_links_count += 1
+                
+                if new_links_count > 0 and self.on_discover:
+                    self.on_discover(new_links_count)
         
         logger.info(f"爬取完成！共爬取 {len(self.results)} 个页面")
         return self.results
