@@ -16,24 +16,29 @@ def main():
     """主函数"""
     # 解析命令行参数
     args = parse_args()
-    
+
     # 验证参数
     if not validate_args(args):
         sys.exit(1)
-    
+
     # 打印配置
     print_config(args)
-    
+
     # 设置日志
     log_level = getattr(logging, args.log_level.upper())
     setup_logger(level=log_level, log_file=args.log_file)
-    
+
     try:
         # 准备自定义请求头
         headers = {}
         if args.user_agent:
             headers['User-Agent'] = args.user_agent
-        
+
+        # 确定是否显示进度条：
+        # 1. 如果用户指定了 --no-progress，则不显示
+        # 2. 如果日志级别为 DEBUG，则不显示（避免干扰调试输出）
+        show_progress = not args.no_progress and log_level != logging.DEBUG
+
         # 创建爬虫实例
         spider = WebSpider(
             start_url=args.url,
@@ -42,7 +47,8 @@ def main():
             same_domain=args.same_domain,
             headers=headers if headers else None,
             timeout=args.timeout,
-            max_retries=args.retries
+            max_retries=args.retries,
+            show_progress=show_progress
         )
         
         # 开始爬取
