@@ -3,12 +3,14 @@
 """
 import time
 import re
+import sys
 from urllib.parse import urljoin, urlparse
 from typing import Set, List, Dict, Optional
 from dataclasses import dataclass, field
 
 import requests
 from bs4 import BeautifulSoup
+from tqdm import tqdm
 
 from .logger import get_logger
 
@@ -49,11 +51,12 @@ class WebSpider:
         same_domain: bool = True,
         headers: Optional[Dict[str, str]] = None,
         timeout: int = 30,
-        max_retries: int = 3
+        max_retries: int = 3,
+        show_progress: bool = True
     ):
         """
         初始化爬虫
-        
+
         Args:
             start_url: 起始URL
             max_depth: 最大爬取深度
@@ -62,6 +65,7 @@ class WebSpider:
             headers: 自定义请求头
             timeout: 请求超时时间（秒）
             max_retries: 最大重试次数
+            show_progress: 是否显示进度条
         """
         self.start_url = start_url
         self.max_depth = max_depth
@@ -69,15 +73,16 @@ class WebSpider:
         self.same_domain = same_domain
         self.timeout = timeout
         self.max_retries = max_retries
-        
+        self.show_progress = show_progress
+
         # 解析起始URL的域名
         parsed = urlparse(start_url)
         self.base_domain = parsed.netloc
         self.base_url = f"{parsed.scheme}://{parsed.netloc}"
-        
+
         # URL去重集合
         self.visited_urls: Set[str] = set()
-        
+
         # 默认请求头
         self.headers = {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
@@ -87,14 +92,21 @@ class WebSpider:
             'Accept-Encoding': 'gzip, deflate, br',
             'Connection': 'keep-alive',
         }
-        
+
         # 更新自定义请求头
         if headers:
             self.headers.update(headers)
-        
+
         # 爬取结果列表
         self.results: List[CrawlResult] = []
-        
+
+        # 进度条对象
+        self._progress_bar: Optional[tqdm] = None
+        # 预计总URL数（用于进度条）
+        self._estimated_total: int = 0
+        # 已处理URL数
+        self._processed_count: int = 0
+
         logger.info(f"爬虫初始化完成: {start_url}")
         logger.info(f"配置: 深度={max_depth}, 延迟={delay}s, 同域名={same_domain}, 超时={timeout}s")
     
@@ -379,37 +391,126 @@ class WebSpider:
         
         return result
     
+    def _init_progress_bar(self, initial_total: int = 1):
+        """
+        初始化进度条
+
+        Args:
+            initial_total: 初始预计总数
+        """
+        if not self.show_progress:
+            return
+
+        # Windows 终端兼容性处理
+        if sys.platform == 'win32':
+            import os
+            # 启用 Windows 虚拟终端序列（支持 ANSI 转义码）
+            try:
+                from ctypes import windll, c_int, byref
+                kernel32 = windll.kernel32
+                stdout_handle = kernel32.GetStdHandle(c_int(-11))
+                mode = c_int(0)
+                kernel32.GetConsoleMode(stdout_handle, byref(mode))
+                kernel32.SetConsoleMode(stdout_handle, mode.value | 0x0004)
+            except Exception:
+                pass  # 如果失败，tqdm 会自动回退到简单模式
+
+        # 动态调整进度条宽度，适配终端大小
+        ncols = None  # 自动适配终端宽度
+        try:
+            import os
+            terminal_width = os.get_terminal_size().columns
+            # 预留一些空间给日志输出，最大120字符
+            ncols = min(terminal_width, 120)
+        except (OSError, AttributeError):
+            ncols = 80  # 默认宽度
+
+        self._progress_bar = tqdm(
+            total=initial_total,
+            desc="爬取进度",
+            unit="页",
+            ncols=ncols,
+            bar_format='{desc}: {n_fmt}/{total_fmt} [{bar}] {percentage:3.0f}% | '
+                      '{rate_fmt} | 预计剩余: {remaining}',
+            file=sys.stdout,
+            dynamic_ncols=True,  # 动态调整列宽
+            miniters=1,
+            smoothing=0.3,
+            ascii=False if sys.platform != 'win32' else None  # Windows 使用 ASCII 字符避免编码问题
+        )
+        self._estimated_total = initial_total
+
+    def _update_progress(self, new_links_count: int = 0):
+        """
+        更新进度条
+
+        Args:
+            new_links_count: 新发现的链接数（用于更新总数）
+        """
+        if not self._progress_bar:
+            return
+
+        self._processed_count += 1
+
+        # 如果有新链接，更新总数
+        if new_links_count > 0:
+            self._estimated_total += new_links_count
+            self._progress_bar.total = self._estimated_total
+
+        self._progress_bar.update(1)
+        self._progress_bar.set_postfix({
+            '已访问': len(self.visited_urls),
+            '队列中': self._estimated_total - self._processed_count
+        })
+
+    def _close_progress_bar(self):
+        """关闭进度条"""
+        if self._progress_bar:
+            self._progress_bar.close()
+            self._progress_bar = None
+
     def crawl(self) -> List[CrawlResult]:
         """
         开始爬取
-        
+
         Returns:
             爬取结果列表
         """
         logger.info("开始爬取...")
-        
+
         # 使用队列进行BFS遍历
         url_queue = [(self.start_url, 0)]  # (url, depth)
-        
-        while url_queue:
-            url, depth = url_queue.pop(0)
-            
-            # 检查深度限制
-            if depth > self.max_depth:
-                logger.debug(f"达到最大深度，跳过: {url}")
-                continue
-            
-            # 爬取页面
-            result = self._crawl_page(url, depth)
-            self.results.append(result)
-            
-            # 如果不是最后一层，将新链接加入队列
-            if depth < self.max_depth:
-                for link in result.links:
-                    normalized_link = self._normalize_url(link)
-                    if normalized_link not in self.visited_urls:
-                        url_queue.append((link, depth + 1))
-        
+
+        # 初始化进度条，初始预计总数为1（起始页面）
+        self._init_progress_bar(initial_total=1)
+
+        try:
+            while url_queue:
+                url, depth = url_queue.pop(0)
+
+                # 检查深度限制
+                if depth > self.max_depth:
+                    logger.debug(f"达到最大深度，跳过: {url}")
+                    continue
+
+                # 爬取页面
+                result = self._crawl_page(url, depth)
+                self.results.append(result)
+
+                # 更新进度条
+                new_links_count = 0
+                if depth < self.max_depth:
+                    for link in result.links:
+                        normalized_link = self._normalize_url(link)
+                        if normalized_link not in self.visited_urls:
+                            url_queue.append((link, depth + 1))
+                            new_links_count += 1
+
+                self._update_progress(new_links_count=new_links_count)
+
+        finally:
+            self._close_progress_bar()
+
         logger.info(f"爬取完成！共爬取 {len(self.results)} 个页面")
         return self.results
     
