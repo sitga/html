@@ -153,6 +153,14 @@ def create_parser() -> argparse.ArgumentParser:
         help='日志文件路径，如果不指定则只输出到控制台'
     )
     
+    # 进度条控制
+    parser.add_argument(
+        '--no-progress',
+        action='store_true',
+        default=False,
+        help='禁用进度条显示 (默认: 显示进度条)'
+    )
+    
     # 版本信息
     parser.add_argument(
         '-v', '--version',
