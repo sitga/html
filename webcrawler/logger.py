@@ -3,7 +3,34 @@
 """
 import logging
 import sys
-from datetime import datetime
+
+
+class TqdmStreamHandler(logging.StreamHandler):
+    """
+    兼容tqdm进度条的日志处理器
+    使用tqdm.write()输出日志，避免干扰进度条显示
+    """
+    
+    def __init__(self, stream=None):
+        super().__init__(stream)
+        self._tqdm_available = False
+        try:
+            from tqdm import tqdm
+            self._tqdm_available = True
+        except ImportError:
+            pass
+    
+    def emit(self, record):
+        try:
+            msg = self.format(record)
+            if self._tqdm_available:
+                from tqdm import tqdm
+                tqdm.write(msg, file=self.stream)
+            else:
+                self.stream.write(msg + self.terminator)
+            self.flush()
+        except Exception:
+            self.handleError(record)
 
 
 def setup_logger(name: str = "webcrawler", level: int = logging.INFO, log_file: str = None) -> logging.Logger:
@@ -30,8 +57,8 @@ def setup_logger(name: str = "webcrawler", level: int = logging.INFO, log_file: 
         datefmt='%Y-%m-%d %H:%M:%S'
     )
     
-    # 控制台处理器
-    console_handler = logging.StreamHandler(sys.stdout)
+    # 控制台处理器 - 使用兼容tqdm的处理器
+    console_handler = TqdmStreamHandler(sys.stdout)
     console_handler.setLevel(level)
     console_handler.setFormatter(formatter)
     logger.addHandler(console_handler)
